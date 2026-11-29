@@ -17,9 +17,8 @@
  * checkpoint, including when COMMIT succeeded but its response was lost.
  *
  * A batch the database refuses for its *data* (SQLSTATE class 22/23) is
- * written record by record so one bad value cannot hold up every machine
- * (2026-09-15: one machine's 42279658848 in an INTEGER column stopped all
- * telemetry). The record that fails is preserved in the private, fsynced
+ * split in order until the rejected record is isolated, so healthy readings
+ * still write in groups. The record that fails is preserved in the private, fsynced
  * quarantine before the checkpoint moves past it. Infrastructure failures
  * keep the original records pending instead of classifying them as bad data.
  */
@@ -89,15 +88,26 @@ function diagnostics(err, records, collectorId) {
   return meta;
 }
 
-export function createFlusher({ pool, journal, collectorId, telemetryInsert, log = () => {}, batchSize = 1000 }) {
+export function createFlusher({
+  pool, journal, collectorId, telemetryInsert, log = () => {}, batchSize = 1000, batchWindowMs = 25
+}) {
+  if (!Number.isInteger(batchWindowMs) || batchWindowMs < 0 || batchWindowMs > 1000) {
+    throw new RangeError('INGEST_FLUSH_WINDOW_MS must be an integer from 0 to 1000');
+  }
   let checkpoint = 0;
   let stopped = false;
   let loop = null;
-  let wakeUp = null;                      // ends a back-off pause early (stop)
-  const pauseFor = ms => new Promise(r => { const t = setTimeout(r, ms); wakeUp = () => { clearTimeout(t); r(); }; });
+  let wakeUp = null;
+  function pauseFor(ms) {
+    return new Promise(resolve => {
+      const finish = () => { wakeUp = null; resolve(); };
+      const timer = setTimeout(finish, ms);
+      wakeUp = () => { clearTimeout(timer); finish(); };
+    });
+  }
   const stats = {
     rows_written: 0, late_written: 0, hourly_upserts: 0, batches: 0, retries: 0,
-    bad_records: 0, last_batch_ms: 0, max_batch_ms: 0, last_commit_at: null, db_ok: true
+    bad_records: 0, last_batch_records: 0, last_batch_ms: 0, max_batch_ms: 0, last_commit_at: null, db_ok: true
   };
 
   async function writeRecords(client, records) {
@@ -206,21 +216,27 @@ export function createFlusher({ pool, journal, collectorId, telemetryInsert, log
     }
   }
 
-  async function applyOneByOne(records) {
-    for (const rec of records) {
-      try {
-        checkpoint = Math.max(checkpoint, await applyTx([rec]));
-      } catch (err) {
-        if (!canQuarantine(err)) throw err;
-        stats.bad_records++;
-        const meta = diagnostics(err, [rec], collectorId);
-        journal.quarantine?.(rec, { reason: 'database_rejected', ...meta });
-        log('error', 'quarantined a reading the database refused', {
-          machine_id: rec.r?.machine_id ?? rec.l?.machine_id, device_time: rec.r?.device_time ?? rec.l?.device_time,
-          seq: rec.s, ...meta
-        });
-        checkpoint = Math.max(checkpoint, await applyTx([rec], { skipData: true }));
+  async function applyRecords(records) {
+    try {
+      checkpoint = Math.max(checkpoint, await applyTx(records));
+    } catch (err) {
+      if (!canQuarantine(err)) throw err;
+      if (records.length > 1) {
+        const midpoint = Math.floor(records.length / 2);
+        await applyRecords(records.slice(0, midpoint));
+        await applyRecords(records.slice(midpoint));
+        return;
       }
+      const [record] = records;
+      const meta = diagnostics(err, records, collectorId);
+      journal.quarantine?.(record, { reason: 'database_rejected', ...meta });
+      checkpoint = Math.max(checkpoint, await applyTx(records, { skipData: true }));
+      stats.bad_records++;
+      log('error', 'quarantined a reading the database refused', {
+        machine_id: record.r?.machine_id ?? record.l?.machine_id,
+        device_time: record.r?.device_time ?? record.l?.device_time,
+        seq: record.s, ...meta
+      });
     }
   }
 
@@ -236,16 +252,10 @@ export function createFlusher({ pool, journal, collectorId, telemetryInsert, log
     const fresh = records.filter(r => r.s > checkpoint);
     if (fresh.length) {
       const t0 = Date.now();
-      try {
-        checkpoint = Math.max(checkpoint, await applyTx(fresh));
-      } catch (err) {
-        if (!canQuarantine(err)) throw err;
-        log('warn', 'batch refused for its data; writing record by record', { ...diagnostics(err, fresh, collectorId), records: fresh.length });
-        await applyOneByOne(fresh);
-      }
-      checkpoint = Math.max(checkpoint, fresh.at(-1).s);
+      await applyRecords(fresh);
       const ms = Date.now() - t0;
-      stats.batches++; stats.last_batch_ms = ms; stats.max_batch_ms = Math.max(stats.max_batch_ms, ms);
+      stats.batches++; stats.last_batch_records = fresh.length;
+      stats.last_batch_ms = ms; stats.max_batch_ms = Math.max(stats.max_batch_ms, ms);
       stats.last_commit_at = new Date().toISOString();
     }
     journal.ack(position, records.length);
@@ -256,6 +266,11 @@ export function createFlusher({ pool, journal, collectorId, telemetryInsert, log
     let pause = 0;
     while (!stopped) {
       try {
+        // Give partial batches a short window to collect more arrivals.
+        // Bypass the wait for a full backlog. MQTT's durable ACK is separate.
+        const pending = journal.stats().pending;
+        if (batchWindowMs && pending > 0 && pending < batchSize) await pauseFor(batchWindowMs);
+        if (stopped) break;
         const n = await pass();
         if (!stats.db_ok) log('info', 'database writes resumed', { pending: journal.stats().pending });
         stats.db_ok = true; pause = 0;
@@ -264,6 +279,7 @@ export function createFlusher({ pool, journal, collectorId, telemetryInsert, log
         stats.retries++;
         if (stats.db_ok) log('error', 'database write failed; readings stay in the journal and will be retried', diagnostics(err, [], collectorId));
         stats.db_ok = false;
+        if (stopped) break;
         pause = Math.min(pause ? pause * 2 : 500, 15_000);
         await pauseFor(pause);
       }

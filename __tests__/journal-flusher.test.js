@@ -5,6 +5,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { jest } from '@jest/globals';
 import { createJournal } from '../src/lib/journal.js';
 import { createFlusher } from '../src/lib/flusher.js';
 import { telemetryInsert } from '../buffer.js';
@@ -20,7 +21,7 @@ const quiet = () => {};
  * failure part-way through a batch leaves nothing behind — as Postgres does.
  */
 function fakeDb() {
-  const db = { telemetry: [], late: [], alarms: [], alarmEvents: [], notifications: [], meters: [], meterQueries: 0, gaps: [], hourly: new Map(), checkpoint: new Map(), down: false, poison: null, refuseQuery: null, queries: 0, loseCommitReply: false };
+  const db = { telemetry: [], late: [], alarms: [], alarmEvents: [], notifications: [], meters: [], meterQueries: 0, gaps: [], hourly: new Map(), checkpoint: new Map(), down: false, poison: null, refuseQuery: null, queries: 0, transactions: 0, loseCommitReply: false };
   db.pool = {
     async query(sql, params) {
       if (db.down) throw Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
@@ -39,7 +40,7 @@ function fakeDb() {
           if (db.down) throw Object.assign(new Error('Connection terminated'), { code: '57P01' });
           const refused = db.refuseQuery?.(sql, params);
           if (refused) throw refused;
-          if (sql === 'BEGIN') { staged = []; return {}; }
+          if (sql === 'BEGIN') { db.transactions++; staged = []; return {}; }
           if (sql === 'ROLLBACK') { staged = []; return {}; }
           if (sql === 'COMMIT') {
             for (const f of staged) f(); staged = [];
@@ -126,10 +127,10 @@ const reading = (machine, t, extra = {}) => ({
   h: [{ company_id: 4, machine_id: machine, shift_id: 1, hour_start: 1000, run: 1, idle: 0, manual: 0, produced: 0, energy: 0 }]
 });
 
-function setup(dir = tmp(), db = fakeDb(), log = quiet) {
+function setup(dir = tmp(), db = fakeDb(), log = quiet, options = {}) {
   const journal = createJournal({ dir, fsyncMs: 5, log: quiet });
   journal.open();
-  const flusher = createFlusher({ pool: db.pool, journal, collectorId: 'c1', telemetryInsert, log, batchSize: 50 });
+  const flusher = createFlusher({ pool: db.pool, journal, collectorId: 'c1', telemetryInsert, log, batchSize: 50, ...options });
   return { dir, db, journal, flusher };
 }
 
@@ -180,6 +181,49 @@ describe('journal', () => {
 });
 
 describe('writer', () => {
+  test('the live writer batches staggered readings in one bounded wait', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+    const { dir, db, journal, flusher } = setup(undefined, undefined, undefined, { batchWindowMs: 100 });
+    try {
+      await flusher.start();
+      const first = journal.append(reading(7, 1));
+      await jest.advanceTimersByTimeAsync(50);
+      expect(db.transactions).toBe(0);
+      await journal.syncThrough(first);
+      expect(journal.stats().durable_seq).toBe(first);
+      journal.append(reading(8, 2, { company_id: 5 }));
+      await jest.advanceTimersByTimeAsync(50);
+      await flusher.stop();
+      expect(db.transactions).toBe(1);
+      expect(db.telemetry.map(row => [row.company_id, row.machine_id])).toEqual([[4, 7], [5, 8]]);
+      expect(flusher.stats().last_batch_records).toBe(2);
+      expect(journal.stats().pending).toBe(0);
+    } finally {
+      await flusher.stop();
+      journal.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+      jest.useRealTimers();
+    }
+  });
+
+  test('full backlog starts writing immediately and stop drains without a batching wait', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+    const { dir, db, journal, flusher } = setup(undefined, undefined, undefined, { batchSize: 2 });
+    try {
+      for (let t = 1; t <= 3; t++) journal.append(reading(7, t));
+      await flusher.start();
+      await flusher.stop();
+      expect(db.telemetry.map(row => row.device_time)).toEqual([1, 2]);
+      expect(await flusher.drain()).toBe(true);
+      expect(db.telemetry.map(row => row.device_time)).toEqual([1, 2, 3]);
+    } finally {
+      await flusher.stop();
+      journal.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+      jest.useRealTimers();
+    }
+  });
+
   test('a lost COMMIT reply is retried without duplicating telemetry or hourly totals', async () => {
     const { db, journal, flusher } = setup();
     journal.append(reading(7, 1));
@@ -253,15 +297,14 @@ describe('writer', () => {
     expect(db.hourly.get('7|1|1000').run).toBe(15);
   });
 
-  test('one bad value does not hold up the plant: the batch is written record by record and only it is skipped', async () => {
+  test('one bad value is isolated while neighboring healthy records still write in batches', async () => {
     const { db, journal, flusher } = setup();
     await flusher.start(); await flusher.stop();
-    journal.append(reading(1, 1));
-    journal.append(reading(2, 2, { mode: 'POISON' }));
-    journal.append(reading(3, 3));
+    for (let t = 1; t <= 50; t++) journal.append(reading(t, t, t === 10 ? { mode: 'POISON' } : {}));
     db.poison = 'POISON';
     await drainPasses(flusher);
-    expect(db.telemetry.map(r => r.machine_id)).toEqual([1, 3]);
+    expect(db.telemetry.map(r => r.machine_id)).toEqual(Array.from({ length: 50 }, (_, i) => i + 1).filter(i => i !== 10));
+    expect(db.transactions).toBeLessThan(16);
     expect(flusher.stats().bad_records).toBe(1);
     expect(journal.stats().pending).toBe(0);         // not retried forever
     expect(db.checkpoint.get('c1')).toBeGreaterThan(0);

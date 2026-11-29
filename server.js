@@ -34,7 +34,8 @@ const journal = createJournal({
   log
 });
 const shifts  = createShiftCache({ pool, log });
-const flusher = createFlusher({ pool, journal, collectorId, telemetryInsert, log });
+const flusher = createFlusher({ pool, journal, collectorId, telemetryInsert, log,
+  batchWindowMs: Number(process.env.INGEST_FLUSH_WINDOW_MS ?? 25) });
 
 export async function startServer(config) {
   try {

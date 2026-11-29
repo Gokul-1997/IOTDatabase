@@ -103,6 +103,8 @@ function metricsText(h) {
     `pms_writer_hourly_upserts_total ${h.writer.hourly_upserts}`,
     `pms_writer_bad_records_total ${h.writer.bad_records}`,
     `pms_writer_retries_total ${h.writer.retries}`,
+    `pms_writer_batches_total ${h.writer.batches}`,
+    `pms_writer_last_batch_records ${h.writer.last_batch_records}`,
     `pms_writer_last_batch_ms ${h.writer.last_batch_ms}`,
     `pms_writer_max_batch_ms ${h.writer.max_batch_ms}`);
   if (h.ingress_lag) lines.push(...lagMetricLines(h.ingress_lag));
