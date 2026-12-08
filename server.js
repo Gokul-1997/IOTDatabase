@@ -4,7 +4,7 @@ import { startHealthServer, setSources } from './health.js';
 import { pool } from './db.js';
 import { redis } from './redis.js';
 import { TELEMETRY_COLUMNS, telemetryInsert } from './buffer.js';
-import { missingTelemetryColumns, missingAlarmColumns, missingTables, missingMeterSchema } from './src/lib/schema-check.js';
+import { missingTelemetryColumns, missingAlarmColumns, missingTables, missingMeterSchema, canRecordMachineComponents } from './src/lib/schema-check.js';
 import { createJournal } from './src/lib/journal.js';
 import { createFlusher } from './src/lib/flusher.js';
 import { createShiftCache } from './src/lib/shifts.js';
@@ -59,6 +59,10 @@ export async function startServer(config) {
             ? 'sparse energy storage is missing — apply Backend migration 063_sparse_energy_observations.sql, then restart the collector'
           : 'the database is missing what this build writes — apply the pending migrations (Backend: npm run migrate), then restart',
       { missing_columns: missing, missing_tables: missingT, missing_alarm_columns: missingA, missing_energy_columns: missingE });
+      return process.exit(1);
+    }
+    if (!await canRecordMachineComponents(pool)) {
+      log('error', 'machine component storage or EXECUTE grant is missing — apply Backend migration 075_machine_component_observations.sql, then restart');
       return process.exit(1);
     }
 

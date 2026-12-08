@@ -57,6 +57,12 @@ export async function missingTables(pool, tables) {
   return tables.filter(t => !have.has(t));
 }
 
+export async function canRecordMachineComponents(pool) {
+  const { rows } = await pool.query(`SELECT to_regclass('machine_component_state') IS NOT NULL
+    AND has_function_privilege(current_user, to_regprocedure('record_machine_components(jsonb)'), 'EXECUTE') AS allowed`);
+  return rows[0]?.allowed === true;
+}
+
 /** Every generated INSERT/merge column must exist before MQTT admission. */
 export async function missingMeterSchema(pool) {
   const columns = [...METER_FIELDS.map(([column]) => column), 'standalone', 'standalone_fields'];

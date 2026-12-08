@@ -37,8 +37,11 @@ try {
     CREATE TABLE users(id int PRIMARY KEY);
     INSERT INTO companies VALUES(4);
     CREATE TABLE notifications(id bigserial PRIMARY KEY,company_id int,user_id int);
-    CREATE TABLE machines(id int PRIMARY KEY,company_id int NOT NULL, UNIQUE(company_id,id));
-    INSERT INTO machines VALUES(7,4);
+    CREATE TABLE machines(id int PRIMARY KEY,company_id int NOT NULL,plant_id int,is_active boolean DEFAULT true,UNIQUE(company_id,id));
+    INSERT INTO machines(id,company_id) VALUES(7,4);
+    CREATE TABLE components(id serial PRIMARY KEY,company_id int,plant_id int,machine_id int,
+      part_name varchar(100),part_number varchar(50),operation_number varchar(50),
+      cycle_time interval,cycle_time_seconds int NOT NULL DEFAULT 0,target int,multiplication_factor int);
     CREATE TABLE telemetry_late(machine_id int, company_id int, device_time bigint, received_at timestamptz, reason text, payload jsonb);
     CREATE TABLE production_hourly(company_id int, machine_id int, shift_id int, hour_start timestamptz,
       run_seconds int, idle_seconds int, manual_seconds int, produced_qty int, energy_kwh double precision,
@@ -60,6 +63,7 @@ try {
   await pool.query(fs.readFileSync(new URL('../../Backend/src/migrations/063_sparse_energy_observations.sql', import.meta.url), 'utf8'));
   const downtimeMigration = fs.readFileSync(new URL('../../Backend/src/migrations/067_controller_downtime_value.sql', import.meta.url), 'utf8');
   await pool.query(downtimeMigration); await pool.query(downtimeMigration);
+  await pool.query(fs.readFileSync(new URL('../../Backend/src/migrations/075_machine_component_observations.sql', import.meta.url), 'utf8'));
   const rights = (await pool.query(`SELECT has_table_privilege('machine_api_user','ingest_gaps','SELECT') AS can_read,
     has_table_privilege('machine_api_user','ingest_gaps','INSERT') AS can_insert,
     has_table_privilege('machine_api_user','ingest_gaps','UPDATE') AS can_update,
@@ -76,7 +80,9 @@ try {
   const processor = createMessageProcessor({ journal, shifts, lookupMachine: async () => machine,
     hydrate: async () => null, redis: { isReady: false } });
   const now = Date.now(), time = Math.floor(now / 1000);
-  await processor.handleMessage('device', { time: time - 2, machine_status: 'RUN', parts_count: 100, downtime: 0 }, now);
+  const component = { part_name: 'Valve body', part_number: '00452-A', operation_number: 'OP20',
+    cycle_time_seconds: 45, target: 160, multiplication_factor: 2 };
+  await processor.handleMessage('device', { time: time - 2, machine_status: 'RUN', parts_count: 100, downtime: 0, component }, now);
   let down = true, loseCommitReply = true;
   const unreliablePool = { connect: async () => {
     if (down) throw new Error('simulated outage');
@@ -93,11 +99,16 @@ try {
     downtime: 4,
     stat_alarm: 1, pmc_alarm: { alarms: [{ code: 'SV0401', type: 'SV', severity: 'CRITICAL' }] },
     powerdata: { total_kw: 12, total_active_energy_kwh: 120 } }, now);
-  await processor.handleMessage('device', { time, machine_status: 'RUN', parts_count: 102 }, now);
+  await processor.handleMessage('device', { time, machine_status: 'RUN', parts_count: 102, component }, now);
   down = false;
   await assert.rejects(flusher.pass(), /lost COMMIT response/);
   await flusher.pass();
   assert.equal((await pool.query('SELECT count(*)::int AS n FROM telemetry_raw')).rows[0].n, 3);
+  assert.deepEqual((await pool.query(`SELECT c.part_number, c.cycle_time_seconds, c.target, c.multiplication_factor, s.details
+    FROM components c JOIN machine_component_state s ON s.component_id=c.id`)).rows, [{
+    part_number: '00452-A', cycle_time_seconds: 45, target: 160, multiplication_factor: 2, details: component
+  }]);
+  assert.equal((await pool.query('SELECT count(*)::int AS n FROM components')).rows[0].n, 1);
   assert.deepEqual((await pool.query('SELECT controller_downtime_value FROM telemetry_raw ORDER BY device_time')).rows
     .map(row => row.controller_downtime_value), [0, 4, null]);
   assert.equal((await pool.query('SELECT count(*)::int AS n FROM energy_meter_readings')).rows[0].n, 1);

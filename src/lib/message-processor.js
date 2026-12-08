@@ -9,6 +9,7 @@ import { alarmFields } from './alarm-text.js';
 import { fingerprint, validDeviceTime } from './admission.js';
 import { fanucBatterySignals, fanucBatteryAlarms } from './fanuc-battery.js';
 import { controllerDowntimeValue } from './controller-downtime.js';
+import { componentObservation } from './component-observation.js';
 
 const RUN_STATES = new Set(['RUN', 'RUNNING', 'CUTTING']);
 const num = v => {
@@ -321,6 +322,9 @@ async function handleMessage(apiKey, payload, receivedAtMs) {
   // hour/shift. Preserve provenance and raw counters for later reconciliation.
 
   const controllerDowntime = controllerDowntimeValue(payload);
+  const previousPart = prev?.plant_id === machine.plant_id ? prev?.reported_component : undefined;
+  const part = componentObservation(payload, previousPart);
+  const partChanged = part !== undefined && JSON.stringify(part) !== JSON.stringify(previousPart);
   const livePayload = {
       machine_id:     machine.id,
       plant_id:       machine.plant_id,
@@ -421,11 +425,14 @@ async function handleMessage(apiKey, payload, receivedAtMs) {
   const reading = meterReading(payload);
   const meterDue = reading !== null;
   livePayload.meter_recorded_at = meterDue ? deviceTime : (prev?.meter_recorded_at ?? null);
-  await admit({ r: row, h: slices, state: livePayload,
+  const checkpointState = part === undefined ? livePayload : { ...livePayload, reported_component: part };
+  await admit({ r: row, h: slices, state: checkpointState,
+    ...(partChanged ? { component: { company_id: machine.company_id, machine_id: machine.id,
+      plant_id: machine.plant_id, device_time: deviceTime, received_at: receivedAt, details: part } } : {}),
     ...(gap ? { gap } : {}),
     ...(alarm ? { a: alarm } : {}),
     ...(meterDue ? { m: { machineId: machine.id, companyId: machine.company_id, at: deviceTime, reading } } : {}) });
-  states.set(machine.id, livePayload);
+  states.set(machine.id, checkpointState);
   remember(machine.id, hash);
   count('accepted');
   if (gap) count('unallocated_parts', producedDelta);

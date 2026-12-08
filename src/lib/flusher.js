@@ -172,6 +172,12 @@ export function createFlusher({
     for (const { text, values } of meterInsertBatches(records.filter(record => record.m).map(record => record.m))) {
       await atStage('energy_meter_readings', () => client.query(text, values));
     }
+    const components = records.filter(record => record.component).map(record => record.component);
+    if (components.length) {
+      await atStage('machine_component_state', () => client.query(
+        'SELECT record_machine_components($1::jsonb)', [JSON.stringify(components)]
+      ));
+    }
     return written;
   }
 
