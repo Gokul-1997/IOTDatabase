@@ -16,7 +16,7 @@ export function componentObservation(payload, previous) {
   if (payload.component === null) return null;
   const values = payload.component === undefined ? payload : payload.component;
   if (!values || typeof values !== 'object' || Array.isArray(values)) return previous;
-  const partName = label(values.part_name) ?? label(payload.job_name);
+  const partName = label(values.part_name);
   const partNumber = label(values.part_number);
   if (!partName && !partNumber) return previous;
   // Older controllers often repeat only the name. Keep the known number
@@ -31,6 +31,7 @@ export function componentObservation(payload, previous) {
     operation_number: operation ?? (samePart ? previous.operation_number : null),
     cycle_time_seconds: positiveInteger(values.cycle_time_seconds) ?? (samePart ? previous.cycle_time_seconds : null),
     target: positiveInteger(values.target) ?? (samePart ? previous.target : null),
-    multiplication_factor: positiveInteger(values.multiplication_factor) ?? (samePart ? previous.multiplication_factor : null)
+    multiplication_factor: positiveInteger(values.multiplication_factor) ?? (samePart ? previous.multiplication_factor : null),
+    ...(samePart && previous.identity_observed_at ? { identity_observed_at: previous.identity_observed_at } : {})
   };
 }

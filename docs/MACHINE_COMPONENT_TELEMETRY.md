@@ -21,13 +21,20 @@ The part name and actual part number are required to create a record in
 Component Master. Operation is optional. Cycle time, target and multiplier
 are optional positive integers. Text fields accept up to 100 characters,
 subject to the Component Master column limits. The same flat keys are
-accepted. `job_name` is accepted as a name for Live. The CNC program number
-remains a program identifier.
+accepted. Live uses the active job or the explicit component identity.
+`job_name` and the CNC program number remain program identifiers.
 
 Omitting the field keeps the last reported component. Send `"component": null`
 to clear it from Live when the machine unloads the part. This keeps the
 Component Master record. A repeated reading does not add a row. Existing
 software-managed jobs and historical production keep their accounting.
+
+When the first part completes after a machine-reported Setting stop, the
+collector can record the elapsed running cycle from consecutive readings
+within the same shift and component. The API checks the recorded downtime
+event before using it to estimate a missing Live target. A saved target or
+configured cycle takes priority. The estimate uses the full shift minus its
+configured break minutes and stays in the units of the machine part counter.
 
 Use the authenticated machine telemetry topic and include the ordinary CNC
 fields and timestamp with the component object. The token and machine

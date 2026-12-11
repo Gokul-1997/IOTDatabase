@@ -10,6 +10,7 @@ import { fingerprint, validDeviceTime } from './admission.js';
 import { fanucBatterySignals, fanucBatteryAlarms } from './fanuc-battery.js';
 import { controllerDowntimeValue } from './controller-downtime.js';
 import { componentObservation } from './component-observation.js';
+import { observeFirstCycle, shiftInstance } from './first-part-cycle.js';
 
 const RUN_STATES = new Set(['RUN', 'RUNNING', 'CUTTING']);
 const num = v => {
@@ -183,7 +184,17 @@ async function handleMessage(apiKey, payload, receivedAtMs) {
      values are whatever it last held, so storing them would record a dead
      network link as an idle machine. Counted, then dropped, so the machine
      goes OFFLINE through the freshness window. */
-  if (isDisconnected(payload)) { count('disconnected'); return; }
+  if (isDisconnected(payload)) {
+    const last = states.get(machine.id);
+    if (last?.company_id === machine.company_id && last.plant_id === machine.plant_id &&
+        last.first_part_cycle?.phase && deviceTime >= last.first_part_cycle.time) {
+      const state = { ...last, first_part_cycle: { ...last.first_part_cycle, phase: null } };
+      await admit({ state });
+      states.set(machine.id, state);
+    }
+    count('disconnected');
+    return;
+  }
 
   const receivedAt = new Date(receivedAtMs).toISOString();
   const ingressLatencyMs = receivedAtMs - deviceTime * 1000;
@@ -323,7 +334,26 @@ async function handleMessage(apiKey, payload, receivedAtMs) {
 
   const controllerDowntime = controllerDowntimeValue(payload);
   const previousPart = prev?.plant_id === machine.plant_id ? prev?.reported_component : undefined;
-  const part = componentObservation(payload, previousPart);
+  let part = componentObservation(payload, previousPart);
+  if (part?.part_number && !part.identity_observed_at && part !== previousPart) {
+    part = { ...part, identity_observed_at: deviceTime };
+  }
+  const program = int(payload.program_number ?? payload.program_no ?? payload.o_number);
+  const firstCycle = observeFirstCycle(
+    prev?.company_id === machine.company_id && prev?.plant_id === machine.plant_id ? prev.first_part_cycle : null,
+    {
+      part, program, time: deviceTime, shiftId, shiftStart: part?.identity_observed_at
+        ? shiftInstance(shifts.shiftsOf(machine.company_id), shiftId, deviceTime) : null,
+      running: normalized.machine_status === 'RUNNING', alarming: normalized.alarm,
+      reason: controllerDowntime, count: partsCount, delta: producedDelta,
+      reliable: !counterUncertain && !prev?.parts_counter_uncertain && ingressLatencyMs <= 60_000
+    }
+  );
+  if (part) {
+    const { observed_cycle_samples: priorSamples, ...details } = part;
+    const samples = firstCycle?.samples;
+    part = samples?.length ? { ...details, observed_cycle_samples: samples } : priorSamples ? details : part;
+  }
   const partChanged = part !== undefined && JSON.stringify(part) !== JSON.stringify(previousPart);
   const livePayload = {
       machine_id:     machine.id,
@@ -393,7 +423,7 @@ async function handleMessage(apiKey, payload, receivedAtMs) {
 
     // running program on the controller — lets the app warn before a
     // transfer overwrites the program an operator is mid-way through
-    program_number: int(payload.program_number ?? payload.program_no ?? payload.o_number),
+    program_number: program,
 
     // controller lifetime counters, in seconds
     total_run_time:     int(payload.total_run_time     ?? payload.powered_on_time),
@@ -426,6 +456,7 @@ async function handleMessage(apiKey, payload, receivedAtMs) {
   const meterDue = reading !== null;
   livePayload.meter_recorded_at = meterDue ? deviceTime : (prev?.meter_recorded_at ?? null);
   const checkpointState = part === undefined ? livePayload : { ...livePayload, reported_component: part };
+  if (firstCycle) checkpointState.first_part_cycle = firstCycle;
   await admit({ r: row, h: slices, state: checkpointState,
     ...(partChanged ? { component: { company_id: machine.company_id, machine_id: machine.id,
       plant_id: machine.plant_id, device_time: deviceTime, received_at: receivedAt, details: part } } : {}),
