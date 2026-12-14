@@ -20,10 +20,10 @@ export function createIdentityWriter({ pool, log, now = () => Date.now() }) {
   const seen = new Map();
   let disabled = false;
 
-  return async function recordControllerIdentity(machineId, identity, focas) {
+  return async function recordControllerIdentity(machineId, identity, focas, companyId) {
     if (disabled) return;
 
-    const fingerprint = JSON.stringify([identity, focas]);
+    const fingerprint = JSON.stringify([companyId, identity, focas]);
     const last = seen.get(machineId);
     if (last && last.fingerprint === fingerprint && now() - last.at < 3_600_000) return;
     /* Marked before the write: a failing write is still retried at most once
@@ -42,10 +42,10 @@ export function createIdentityWriter({ pool, log, now = () => Date.now() }) {
                 controlled_axes    = COALESCE($7, controlled_axes),
                 focas_result       = COALESCE($8::jsonb, focas_result),
                 controller_seen_at = NOW()
-          WHERE id = $1`,
+          WHERE id = $1 AND company_id = $9 AND is_active = true`,
         [machineId, id.controller_ip ?? null, id.cnc_series ?? null, id.cnc_version ?? null,
          id.cnc_type ?? null, id.cnc_machine_type ?? null, id.controlled_axes ?? null,
-         focas ? JSON.stringify(focas) : null]
+         focas ? JSON.stringify(focas) : null, companyId]
       );
     } catch (err) {
       if (err && err.code === '42501') {
@@ -56,5 +56,52 @@ export function createIdentityWriter({ pool, log, now = () => Date.now() }) {
       }
       throw err;
     }
+  };
+}
+
+// Controller metadata is a current snapshot. Keep a single SQL request in
+// flight and a bounded FIFO of machines while the journal continues to admit
+// telemetry. Merge sparse updates like the COALESCEs in the UPDATE above.
+export function createIdentityQueue({ write, count, log, limit = 1024 }) {
+  const pending = new Map();
+  let writing = false;
+  let idle = Promise.resolve();
+  async function drain() {
+    writing = true;
+    try {
+      while (pending.size) {
+        const [machineId, { companyId, identity, focas }] = pending.entries().next().value;
+        pending.delete(machineId);
+        try {
+          await write(machineId, identity, focas, companyId);
+        } catch (error) {
+          count('identity_write_failed');
+          log('error', 'controller identity write failed', { machine_id: machineId, error: error.message });
+        }
+      }
+    } finally {
+      writing = false;
+    }
+  }
+  return {
+    enqueue(machineId, companyId, identity, focas) {
+      const previous = pending.get(machineId);
+      if (!previous && pending.size >= limit) {
+        count('identity_queue_full');
+        return;
+      }
+      if (previous && previous.companyId === companyId) {
+        if (!identity) identity = previous.identity;
+        else if (previous.identity) {
+          identity = { ...identity };
+          for (const [key, value] of Object.entries(previous.identity)) identity[key] ??= value;
+        }
+        focas ??= previous.focas;
+      }
+      pending.set(machineId, { companyId, identity, focas });
+      if (!writing) idle = drain();
+    },
+    size: () => pending.size + Number(writing),
+    whenIdle: () => idle
   };
 }

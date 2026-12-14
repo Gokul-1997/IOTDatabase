@@ -1,5 +1,5 @@
 import { hourlySlices, istHourStart } from './hourly.js';
-import { partsCounterStep, partsCountOf } from './parts-delta.js';
+import { observePartsCounter, partsCountOf } from './parts-delta.js';
 import { energyStep } from './energy-step.js';
 import { isEnergyPacket, observationTime } from './energy-packet.js';
 import { powerSignals, meterReading } from './power-signals.js';
@@ -11,6 +11,7 @@ import { fanucBatterySignals, fanucBatteryAlarms } from './fanuc-battery.js';
 import { controllerDowntimeValue } from './controller-downtime.js';
 import { componentObservation } from './component-observation.js';
 import { observeFirstCycle, shiftInstance } from './first-part-cycle.js';
+import { createIdentityQueue } from './controller-identity.js';
 
 const RUN_STATES = new Set(['RUN', 'RUNNING', 'CUTTING']);
 const num = v => {
@@ -26,9 +27,15 @@ function normalizeMachineState(status, payload) {
 /** Accepted state changes follow durable journal admission, independent of Redis availability. */
 export function createMessageProcessor({ journal, shifts, lookupMachine, hydrate, redis,
   recordControllerIdentity = async () => {}, recordMessage = () => {}, count = () => {},
+  partsResetRecoveryMachines = process.env.PARTS_RESET_RECOVERY_MACHINES || '',
   log = () => {}, ingressLag, maxStaleMs = 300_000, maxDedup = 10_000, commandTimeoutMs = 250 }) {
+  // Comma-separated company_id:machine_id pairs. No global or wildcard opt-in.
+  const recoverCounters = new Set(partsResetRecoveryMachines.split(',').map(pair => pair.trim()));
   const states = journal.latestStates?.() || new Map();
   const accepted = new Map();
+  const identities = createIdentityQueue({ write: recordControllerIdentity, count, log });
+  let lastCncAt, lastEnergyAt, lastPublishedAt;
+  let stopping = false;
   function seen(machineId, hash) {
     const at = accepted.get(`${machineId}:${hash}`);
     return at != null && Date.now() - at < 300_000;
@@ -69,11 +76,30 @@ export function createMessageProcessor({ journal, shifts, lookupMachine, hydrate
   const pendingLive = new Map();
   const maxPendingLive = 1024;
   let publishingLive = false;
+  let recoveringLive = false;
+  const timedOut = Symbol('redis timeout');
+
+  // A timeout alone leaves EXEC queued and possibly running. Tear down the
+  // old connection before issuing another transaction, and let node-redis
+  // apply its reconnect backoff. Never replay an EXEC of uncertain outcome.
+  async function recoverLive() {
+    count('redis_live_timeout');
+    if (stopping || !redis.isReady || redis.isOpen === false) return;
+    recoveringLive = true;
+    try {
+      redis.destroy();
+      await redis.connect();
+    } catch (error) {
+      log('warn', 'Redis live reconnect failed', { error: error.message });
+    } finally {
+      recoveringLive = false;
+    }
+  }
 
   async function drainLive() {
     publishingLive = true;
     try {
-      while (pendingLive.size) {
+      while (pendingLive.size && !stopping) {
         const [liveKey, { lastKey, payload, acceptedAt }] = pendingLive.entries().next().value;
         pendingLive.delete(liveKey);
         if (!redis.isReady) {
@@ -83,16 +109,22 @@ export function createMessageProcessor({ journal, shifts, lookupMachine, hydrate
         }
         // Skip snapshots delayed past the collector's freshness window.
         if (Date.now() - acceptedAt >= maxStaleMs) { count('redis_degraded'); continue; }
-        let slow = false;
-        const timer = setTimeout(() => { slow = true; count('redis_degraded'); }, commandTimeoutMs);
+        let timer;
+        const deadline = new Promise(resolve => { timer = setTimeout(resolve, commandTimeoutMs, timedOut); });
         timer.unref?.();
         try {
-          await redis.multi().setEx(lastKey, 300, String(payload.received_at))
+          const transaction = redis.multi().setEx(lastKey, 300, String(payload.received_at))
             .setEx(liveKey, 300, JSON.stringify(payload))
             .publish('machine_updates', JSON.stringify({ ...payload, ingested_at: Math.floor(acceptedAt / 1000) }))
             .exec();
+          if (await Promise.race([transaction, deadline]) === timedOut) {
+            count('redis_degraded');
+            await recoverLive();
+          } else {
+            lastPublishedAt = Date.now();
+          }
         } catch {
-          if (!slow) count('redis_degraded');
+          count('redis_degraded');
         } finally {
           clearTimeout(timer);
         }
@@ -103,7 +135,7 @@ export function createMessageProcessor({ journal, shifts, lookupMachine, hydrate
   }
 
   function publishLive(payload, lastKey, liveKey) {
-    if (!redis?.isReady) { count('redis_degraded'); return; }
+    if (stopping || (!recoveringLive && !redis?.isReady)) { count('redis_degraded'); return; }
     if (!pendingLive.has(liveKey) && pendingLive.size >= maxPendingLive) {
       pendingLive.delete(pendingLive.keys().next().value);
       count('redis_degraded');
@@ -166,6 +198,7 @@ async function handleEnergy(machine, payload, deviceTime, receivedAt, hash) {
   await admit({ m: { machineId: machine.id, companyId: machine.company_id,
     at: deviceTime, reading, standalone: true }, h: slices, state, ...(gap ? { gap } : {}) });
   states.set(machine.id, state); remember(machine.id, hash); count('accepted');
+  lastEnergyAt = Date.now();
   count('energy_accepted');
   recordMessage(`${machine.company_id}-${machine.id}-${machine.machine_serial_no}`, payload);
 }
@@ -245,10 +278,11 @@ async function handleMessage(apiKey, payload, receivedAtMs) {
   }
 
   const counterBaseline = partsCountOf(prev?.parts_baseline) ?? prevPartsCount;
-  const counter = partsCounterStep(counterBaseline, partsCount, gapSeconds);
+  const recoverCounter = recoverCounters.has(`${machine.company_id}:${machine.id}`);
+  const counter = observePartsCounter(prev, partsCount, gapSeconds, recoverCounter);
   const producedDelta = counter.delta;
-  const counterRecovered = partsCount != null &&
-    (counterBaseline == null || partsCount <= 2 || partsCount > Number(counterBaseline));
+  const counterRecovered = counter.recovered || (partsCount != null &&
+    (counterBaseline == null || partsCount <= 2 || partsCount > Number(counterBaseline)));
   const counterUncertain = counter.regressed || (!!prev?.parts_counter_uncertain && !counterRecovered);
   if (counter.regressed) {
     count('parts_counter_regression');
@@ -293,11 +327,25 @@ async function handleMessage(apiKey, payload, receivedAtMs) {
         prevMode:   prev.mode,
         from:       Number(prev.received_at),
         to:         longGap ? Number(prev.received_at) + 60 : deviceTime,
-        produced:   longGap ? 0 : producedDelta,
+        produced:   longGap ? 0 : counter.defer ? 1 : producedDelta,
         energy:     !unallocatedEnergy && meterFrom === Number(prev.received_at) ? energyDelta : null,
         shifts:     shifts.shiftsOf(machine.company_id)
       })
     : [];
+  // Capture the tentative part's exact hour/shift using the normal slicing
+  // rules. Only the quantity is deferred. Time and energy are recorded now.
+  if (counter.defer) {
+    const bucket = slices.find(slice => slice.produced === 1);
+    if (bucket) {
+      counter.reset.pending = { hour_start: bucket.hour_start, shift_id: bucket.shift_id };
+      bucket.produced = 0;
+    }
+  }
+  if (counter.release?.shift_id) {
+    slices.push({ company_id: machine.company_id, machine_id: machine.id,
+      shift_id: counter.release.shift_id, hour_start: counter.release.hour_start,
+      run: 0, idle: 0, manual: 0, produced: 1, energy: 0 });
+  }
   // The device timestamp has one-second resolution. A distinct reading can
   // advance the counter in that same second: keep the quantity exactly once
   // without inventing elapsed runtime or a second of energy use.
@@ -455,7 +503,12 @@ async function handleMessage(apiKey, payload, receivedAtMs) {
   const reading = meterReading(payload);
   const meterDue = reading !== null;
   livePayload.meter_recorded_at = meterDue ? deviceTime : (prev?.meter_recorded_at ?? null);
-  const checkpointState = part === undefined ? livePayload : { ...livePayload, reported_component: part };
+  const keepReset = counter.reset || (recoverCounter && counterUncertain);
+  const checkpointState = part !== undefined || keepReset || counter.ceiling != null
+    ? { ...livePayload } : livePayload;
+  if (part !== undefined) checkpointState.reported_component = part;
+  if (keepReset) checkpointState.parts_reset = counter.reset ?? null;
+  if (counter.ceiling != null) checkpointState.parts_reset_ceiling = counter.ceiling;
   if (firstCycle) checkpointState.first_part_cycle = firstCycle;
   await admit({ r: row, h: slices, state: checkpointState,
     ...(partChanged ? { component: { company_id: machine.company_id, machine_id: machine.id,
@@ -464,27 +517,46 @@ async function handleMessage(apiKey, payload, receivedAtMs) {
     ...(alarm ? { a: alarm } : {}),
     ...(meterDue ? { m: { machineId: machine.id, companyId: machine.company_id, at: deviceTime, reading } } : {}) });
   states.set(machine.id, checkpointState);
+  if (counter.recovered) {
+    count('parts_counter_recovered');
+    log('info', 'resumed production after counter reset', {
+      machine_id: machine.id, company_id: machine.company_id, previous_baseline: counterBaseline, reported: partsCount
+    });
+  }
   remember(machine.id, hash);
   count('accepted');
+  lastCncAt = Date.now();
   if (gap) count('unallocated_parts', producedDelta);
   recordMessage(`${machine.company_id}-${machine.id}-${machine.machine_serial_no}`, payload);
   publishLive(livePayload, lastKey, liveKey);
 
-
-  /* The controller's own identity describes the machine, not the moment,
-     so it is written to `machines` rather than to 450,000 rows a day.
-     Rate-limited and bounded: only one intake callback is active, so
-     a database outage cannot accumulate unlimited identity-write promises. */
+  // Only after durable admission. A slow machines UPDATE must never hold up
+  // this MQTT acknowledgement or readings from other controllers.
   const identity = controllerIdentity(payload);
   const focas    = focasResult(payload);
-  if (identity || focas) {
-    await recordControllerIdentity(machine.id, identity, focas).catch(err =>
-      log('error', 'controller identity write failed',
-        { machine_id: machine.id, error: err.message }));
-  }
-
+  if (!stopping && (identity || focas)) identities.enqueue(machine.id, machine.company_id, identity, focas);
 }
 
-  return { handleMessage, stats: () => ({ machines: states.size, dedup_entries: accepted.size }),
+  async function stopSideEffects(timeoutMs) {
+    stopping = true;
+    pendingLive.clear();
+    if (!identities.size() || timeoutMs <= 0) return;
+    let timer;
+    const deadline = new Promise(resolve => { timer = setTimeout(resolve, timeoutMs); });
+    try { await Promise.race([identities.whenIdle(), deadline]); }
+    finally { clearTimeout(timer); }
+  }
+
+  const age = at => at == null ? null : Math.max(0, Date.now() - at);
+  return { handleMessage, stopSideEffects,
+    stats: () => ({
+      machines: states.size, dedup_entries: accepted.size,
+      identity_pending: identities.size(),
+      live_pending: pendingLive.size + Number(publishingLive && !recoveringLive),
+      live_reconnecting: recoveringLive,
+      last_publish_ms_ago: age(lastPublishedAt),
+      last_cnc_accepted_ms_ago: age(lastCncAt),
+      last_energy_accepted_ms_ago: age(lastEnergyAt)
+    }),
     state: machineId => states.get(machineId) };
 }

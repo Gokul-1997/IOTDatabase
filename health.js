@@ -17,9 +17,10 @@ let errorsTotal   = 0;
    without being counted here. */
 const outcomes = {
   accepted: 0, late_stale: 0, late_out_of_order: 0, duplicate: 0, unknown_machine: 0,
-  invalid: 0, disconnected: 0, journal_refused: 0, redis_degraded: 0
+  invalid: 0, disconnected: 0, journal_refused: 0, redis_degraded: 0,
+  redis_live_timeout: 0, identity_queue_full: 0, identity_write_failed: 0
 };
-let sources = { journal: null, flusher: null, lag: null };
+let sources = { journal: null, flusher: null, lag: null, processor: null };
 
 export function setMqttConnected(state) { mqttConnected = !!state; }
 export function markMessage()           { messagesTotal++; lastMessageAt = Date.now(); }
@@ -55,6 +56,8 @@ async function buildHealth() {
   const msSinceMessage = lastMessageAt ? Date.now() - lastMessageAt : null;
   const journal = sources.journal?.stats() ?? null;
   const writer  = sources.flusher?.stats() ?? null;
+  const commitAt = Date.parse(writer?.last_commit_at);
+  const delivery = sources.processor?.stats() ?? null;
   const lag     = sources.lag?.snapshot() ?? null;
 
   // healthy = connected to all three, and the writer is keeping up
@@ -67,7 +70,8 @@ async function buildHealth() {
     db:    { connected: db, pool: { total: pool.totalCount, idle: pool.idleCount, waiting: pool.waitingCount } },
     redis: { connected: rd },
     journal,
-    writer,
+    writer: writer && { ...writer, last_commit_ms_ago: Number.isFinite(commitAt) ? Math.max(0, Date.now() - commitAt) : null },
+    delivery,
     ingress_lag: lag,
     outcomes,
     counters: { messages_total: messagesTotal, errors_total: errorsTotal }
@@ -98,6 +102,7 @@ function metricsText(h) {
     `pms_journal_failed ${h.journal.failed ? 1 : 0}`);
   if (h.writer) lines.push(
     `pms_writer_db_ok ${h.writer.db_ok ? 1 : 0}`,
+    `pms_writer_last_commit_ms_ago ${h.writer.last_commit_ms_ago ?? -1}`,
     `pms_writer_rows_total ${h.writer.rows_written}`,
     `pms_writer_late_rows_total ${h.writer.late_written}`,
     `pms_writer_hourly_upserts_total ${h.writer.hourly_upserts}`,
@@ -107,6 +112,13 @@ function metricsText(h) {
     `pms_writer_last_batch_records ${h.writer.last_batch_records}`,
     `pms_writer_last_batch_ms ${h.writer.last_batch_ms}`,
     `pms_writer_max_batch_ms ${h.writer.max_batch_ms}`);
+  if (h.delivery) lines.push(
+    `pms_identity_pending ${h.delivery.identity_pending}`,
+    `pms_redis_live_pending ${h.delivery.live_pending}`,
+    `pms_redis_live_reconnecting ${h.delivery.live_reconnecting ? 1 : 0}`,
+    `pms_redis_last_publish_ms_ago ${h.delivery.last_publish_ms_ago ?? -1}`,
+    `pms_last_accepted_ms_ago{source="cnc"} ${h.delivery.last_cnc_accepted_ms_ago ?? -1}`,
+    `pms_last_accepted_ms_ago{source="energy"} ${h.delivery.last_energy_accepted_ms_ago ?? -1}`);
   if (h.ingress_lag) lines.push(...lagMetricLines(h.ingress_lag));
   return lines.join('\n') + '\n';
 }

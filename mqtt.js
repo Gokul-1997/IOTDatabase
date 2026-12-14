@@ -1,7 +1,7 @@
 import mqtt from 'mqtt';
 import { pool } from './db.js';
 import { redis } from './redis.js';
-import { setMqttConnected, markMessage, markError, count } from './health.js';
+import { setMqttConnected, markMessage, markError, count, setSources } from './health.js';
 import { recordMessage, startMqttLogger } from './mqtt-logger.js';
 import { createIdentityWriter } from './src/lib/controller-identity.js';
 import { createLagTracker } from './src/lib/ingress-lag.js';
@@ -77,6 +77,7 @@ export async function startMQTT(config = mqttConfig()) {
   await preloadMachines();
   processor = createMessageProcessor({ journal, shifts, lookupMachine, hydrate, redis,
     recordControllerIdentity, recordMessage, count, log, ingressLag });
+  setSources({ processor });
   startMqttLogger();
   refreshTimer = setInterval(() => preloadMachines().catch(error =>
     log('error', 'machine refresh failed', { error: error.message })), 30_000);
@@ -108,4 +109,5 @@ export async function stopMQTT(timeoutMs = 3000) {
   while (intake.stats().active && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
   await new Promise(resolve => client.end(true, {}, resolve));
   setMqttConnected(false);
+  await processor.stopSideEffects(Math.min(1000, deadline - Date.now()));
 }

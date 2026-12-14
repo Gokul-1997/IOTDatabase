@@ -83,3 +83,52 @@ export function partsCounterStep(previous, current, gapSeconds = 0) {
   if (count < baseline && count > 2) return { delta: 0, baseline, regressed: true };
   return { delta: partsDelta(baseline, count, gapSeconds), baseline: count, regressed: false };
 }
+
+/**
+ * Optional recovery for controllers that can restart above 2 while offline.
+ * A rising replay is indistinguishable from a new counter, so enable this
+ * only for reviewed machines. Never count the value carried into reconnect.
+ * The first +1 is journaled with its original production bucket and is
+ * released only if a second +1 confirms progress below the old high.
+ */
+export function observePartsCounter(previous, current, gapSeconds, recover = false) {
+  const baseline = partsCountOf(previous?.parts_baseline) ?? partsCountOf(previous?.parts_count);
+  const count = partsCountOf(current);
+  const step = partsCounterStep(baseline, count, gapSeconds);
+  let candidate = previous?.parts_reset;
+
+  // Keep this guard even if recovery is subsequently disabled. A jump to
+  // a cached total must not book the difference from the lowered baseline.
+  const ceiling = previous?.parts_reset_ceiling;
+  if (ceiling != null && (count === null || count > 2)) {
+    if (step.delta > 1) step.delta = 0;
+    if (count === null || count < ceiling) step.ceiling = ceiling;
+  }
+
+  if (!recover || baseline === null) return step;
+  if (gapSeconds >= GAP_RECOVERY_THRESHOLD_SEC) {
+    // Some controllers resume status messages before the counter is available.
+    return count === null || step.regressed ? { ...step, reset: { count } } : step;
+  }
+  if (gapSeconds > 60) return step;
+
+  // Upgrade an already stuck journal once, only with evidence of a CNC
+  // outage. Start at its latest reading, never backfill the missing period.
+  // A null marker means this collector already rejected a candidate.
+  const gap = previous.last_gap;
+  const prior = partsCountOf(previous.parts_count);
+  if (candidate === undefined && previous.parts_counter_uncertain &&
+      gap?.known_state_seconds === 60 && gap.to - gap.from >= GAP_RECOVERY_THRESHOLD_SEC &&
+      prior > 2 && prior < baseline) {
+    candidate = { count: prior };
+  }
+  if (!candidate) return step;
+  if (count === null) return candidate.count === null ? { ...step, reset: candidate } : step;
+  if (!step.regressed) return step;
+  if (candidate.count === null) return { ...step, reset: { count } };
+  if (count === candidate.count) return { ...step, reset: candidate };
+  if (gapSeconds === 0 || count !== candidate.count + 1) return step;
+  if (!candidate.pending) return { ...step, defer: true, reset: { count, pending: {} } };
+  return { delta: 1, baseline: count, regressed: false, recovered: true,
+    release: candidate.pending, ceiling: ceiling ?? baseline };
+}
