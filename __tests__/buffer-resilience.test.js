@@ -44,6 +44,22 @@ describe('integer columns never receive a value that does not fit', () => {
     expect(rowValues(row({ total_cutting_time: 42279658848 }))[col('total_cutting_time')]).toBe(42279658848);
   });
 
+  test.each(['run_time', 'total_run_time', 'total_cutting_time'])('%s rejects negative duration without losing valid fields', field => {
+    const v = rowValues(row({ [field]: -2143880, parts_count: 2, alarm: true }));
+    expect(v[col(field)]).toBeNull();
+    expect(v[col('parts_count')]).toBe(2);
+    expect(v[col('alarm')]).toBe(true);
+    expect(rowValues(row({ [field]: 0 }))[col(field)]).toBe(0);
+  });
+
+  test('an oversized run_time and a negative cutting time leave the rest of the batch intact', () => {
+    const bad = rowValues(row({ machine_id: 88, run_time: 11073770881, total_cutting_time: -59040743080, parts_count: 5789 }));
+    expect(bad[col('run_time')]).toBeNull();
+    expect(bad[col('total_cutting_time')]).toBeNull();
+    expect(bad[col('parts_count')]).toBe(5789);
+    expect(rowValues(row({ machine_id: 88, run_time: 37 }))[col('run_time')]).toBe(37);
+  });
+
   test('numeric strings are read, fractions truncated, junk is NULL', () => {
     const v = rowValues(row({ status: '4', run_time: 12.7, program_number: 'O1083' }));
     expect(v[col('status')]).toBe(4);

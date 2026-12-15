@@ -7,6 +7,7 @@ import { conditionSignals, isAlarming, isDisconnected, controllerIdentity, focas
 import { alarmKey, alarmTransition } from './alarm-transition.js';
 import { alarmFields } from './alarm-text.js';
 import { fingerprint, validDeviceTime } from './admission.js';
+import { MAX_STALE_MS } from './ingress-lag.js';
 import { fanucBatterySignals, fanucBatteryAlarms } from './fanuc-battery.js';
 import { controllerDowntimeValue } from './controller-downtime.js';
 import { componentObservation } from './component-observation.js';
@@ -28,7 +29,7 @@ function normalizeMachineState(status, payload) {
 export function createMessageProcessor({ journal, shifts, lookupMachine, hydrate, redis,
   recordControllerIdentity = async () => {}, recordMessage = () => {}, count = () => {},
   partsResetRecoveryMachines = process.env.PARTS_RESET_RECOVERY_MACHINES || '',
-  log = () => {}, ingressLag, maxStaleMs = 300_000, maxDedup = 10_000, commandTimeoutMs = 250 }) {
+  log = () => {}, ingressLag, maxStaleMs = MAX_STALE_MS, maxDedup = 10_000, commandTimeoutMs = 250 }) {
   // Comma-separated company_id:machine_id pairs. No global or wildcard opt-in.
   const recoverCounters = new Set(partsResetRecoveryMachines.split(',').map(pair => pair.trim()));
   const states = journal.latestStates?.() || new Map();
@@ -203,7 +204,7 @@ async function handleEnergy(machine, payload, deviceTime, receivedAt, hash) {
   recordMessage(`${machine.company_id}-${machine.id}-${machine.machine_serial_no}`, payload);
 }
 
-async function handleMessage(apiKey, payload, receivedAtMs) {
+async function handleMessage(apiKey, payload, receivedAtMs, retained = false) {
   const machine = await lookupMachine(apiKey);
   if (!machine) { count('unknown_machine'); return; }   // negative-cached; not logged per message
 
@@ -232,7 +233,7 @@ async function handleMessage(apiKey, payload, receivedAtMs) {
   const receivedAt = new Date(receivedAtMs).toISOString();
   const ingressLatencyMs = receivedAtMs - deviceTime * 1000;
   const energyPacket = isEnergyPacket(payload);
-  ingressLag?.observe(machine.id, ingressLatencyMs, energyPacket ? 'energy' : 'cnc');
+  ingressLag?.observe(machine.id, ingressLatencyMs, energyPacket ? 'energy' : 'cnc', retained);
 
   if (ingressLatencyMs > maxStaleMs) {
     await keepLate(machine, payload, deviceTime, receivedAt, 'stale', ingressLatencyMs);

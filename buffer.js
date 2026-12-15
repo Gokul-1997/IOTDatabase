@@ -43,7 +43,10 @@ const RUN_STATES = new Set(['RUN', 'RUNNING', 'CUTTING']);
  */
 const INT2 = [-32768, 32767];
 const INT4 = [-2147483648, 2147483647];
-const INT8 = [-Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER];
+// A duration cannot be negative even when the signed SQL column permits it.
+// Keep the full safe BIGINT range for the cumulative counters.
+const DURATION_INT4 = [0, INT4[1]];
+const DURATION_INT8 = [0, Number.MAX_SAFE_INTEGER];
 
 const rangeWarned = new Map();   // `${machine}:${column}` -> last warning, ms
 
@@ -60,8 +63,12 @@ function ranged(column, [min, max], read) {
     const now = Date.now();
     if (!rangeWarned.has(key) || now - rangeWarned.get(key) > 600_000) {
       rangeWarned.set(key, now);
-      log('warn', 'telemetry value out of range for its column — stored as NULL', {
-        machine_id: row?.machine_id, column, value: String(v).slice(0, 40), range: [min, max]
+      const message = min === 0 && n < 0
+        ? 'negative telemetry duration — stored as NULL'
+        : 'telemetry value out of range for its column — stored as NULL';
+      log('warn', message, {
+        machine_id: row?.machine_id, device_time: row?.device_time,
+        column, value: String(v).slice(0, 40), range: [min, max]
       });
     }
     return null;
@@ -80,9 +87,9 @@ const COLUMNS = [
   ['spindle_load',           r => r.spindle_load ?? null],
   ['feed_rate',              r => r.feed_rate ?? null],
   ['cutting_speed',          r => r.cutting_speed ?? null],
-  ['total_run_time',         ranged('total_run_time', INT8, r => r.total_run_time)],
-  ['total_cutting_time',     ranged('total_cutting_time', INT8, r => r.total_cutting_time)],
-  ['run_time',               ranged('run_time', INT4, r => r.run_time)],
+  ['total_run_time',         ranged('total_run_time', DURATION_INT8, r => r.total_run_time)],
+  ['total_cutting_time',     ranged('total_cutting_time', DURATION_INT8, r => r.total_cutting_time)],
+  ['run_time',               ranged('run_time', DURATION_INT4, r => r.run_time)],
   ['program_number',         ranged('program_number', INT4, r => r.program_number)],
   ['device_time',            r => r.device_time ?? null],
   ['mode',                   r => r.mode ?? null],

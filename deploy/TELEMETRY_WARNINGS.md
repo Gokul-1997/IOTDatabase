@@ -1,10 +1,18 @@
 # Reading the collector warnings
 
-The supplied 14 October 2026 log shows the collector staying up beyond 30 seconds. PM2 resetting its restart delay is normal after a stable run; this line is not an application error. It does not independently prove that every machine's data is current.
+PM2 resets its restart delay after a stable run. To investigate a restart, check the preceding shutdown signal, exit code, pending journal count and the next MQTT connection. An intentional Redis quit during shutdown logs at info level. An unexpected close still warns. Check Redis readiness and live delivery counters after reconnect.
 
 ## Readings arriving late
 
-Lag is collector receipt time minus the gateway's `payload.time` in epoch seconds. The outer PM2 timestamp is IST while JSON `t` is UTC; their 5h30m difference is normal and does not itself create lag.
+Lag is collector receipt time minus the observation time. CNC uses epoch seconds in `time`. A standalone energy packet can use a timezone-qualified `timestamp`. The PM2 timestamp is IST and JSON `t` is UTC. Their 5h30m difference is normal.
+
+Read the summary for each source independently. The collector logs a reminder every 15 minutes during persistent lag. Counts cover the indicated window only.
+
+- `late_readings` counts observations over 10 seconds old, including stale readings. This count alone cannot establish data loss.
+- `stale_readings` counts the subset over 300 seconds old. Exactly 300 seconds stays within the age limit. A younger out-of-order packet can still be set aside.
+- `stale_by_machine` gives the stale count for each affected machine and the subset marked retained by the broker. A publisher can replay old samples without the RETAIN flag.
+- Compare these observations with committed rows in `telemetry_late` and the writer counters. An alert can precede a database commit.
+- If `outcomes.invalid_empty_machine_key` increases, check publisher configuration for `machines//telemetry`. Configure the assigned machine key securely. This counter is a subset of `invalid`. Never assign a missing key by guessing from an IP address.
 
 - Machine 23: 61,762,437ms is about 17h 9m 22s old.
 - Other listed machines: roughly 10–24s, above the 10s warning threshold.
@@ -17,7 +25,7 @@ The previous logger could announce “readings on time again” when no late rea
 
 ## run_time outside the accepted integer range
 
-Machine 17 sent `run_time=22145929707`. The collector currently protects this field with the signed 32-bit range, whose maximum is 2,147,483,647. It substitutes NULL for this field and logs the value, leaving the other fields available for insertion instead of letting one overflow fail the multi-machine batch. This warning is not a process crash.
+All three CNC durations must be nonnegative. The database writer accepts `run_time` through 2,147,483,647 and preserves the wider safe integer range of `total_run_time` and `total_cutting_time`. An invalid field becomes NULL. Other fields, including valid zero durations, remain available. A positive value within the storage range can still be incorrect at the publisher.
 
 Verify the controller/device field and unit before choosing a correction. A milliseconds counter needs explicit, documented conversion if the API contract is seconds; a legitimate large integer counter may need a matching schema and collector change. Do not guess the unit, clamp the counter, divide every device's value by 1000, or widen a compressed Timescale column without version/restore review. Existing warning suppression is once per machine/column per 10 minutes.
 
@@ -30,8 +38,4 @@ WHERE table_schema = 'public' AND table_name = 'telemetry_raw'
   AND column_name IN ('run_time', 'total_run_time', 'total_cutting_time');
 ```
 
-Obtain one raw machine 17 sample containing `time`, `run_time`, `total_run_time` and `total_cutting_time`, with credentials removed. The gateway/controller documentation must establish the unit. The dashboard's run/idle production duration comes from `production_hourly.run_seconds` and state observations, rather than this raw `run_time` counter.
-
-No database type or sender value was changed based only on the warning.
-
-The recovery correction passed all 18 collector suites / 342 tests, including five new recovery regressions and the disposable broker tests. The source correction is local and requires deployment; the pasted server log predates it.
+Compare consecutive samples containing only `time`, `run_time`, `total_run_time` and `total_cutting_time` against controller readings. Check return codes, field mapping, signedness and units. The dashboard calculates production runtime from state observations and `production_hourly.run_seconds` independently of these three counters.

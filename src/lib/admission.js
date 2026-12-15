@@ -45,9 +45,16 @@ export function installAdmission(client, { process, count = () => {}, log = () =
     if (active) { count('admission_failed'); client.stream.destroy(); return; }
     const receivedAtMs = now();
     const parsed = parseTelemetry(packet, receivedAtMs, maxBytes);
-    if (!parsed) { count('invalid'); callback(); return; } // poison packets must not replay forever
+    if (!parsed) {
+      count('invalid');
+      // Never infer a machine from a payload or put credentials in diagnostics.
+      if (packet.topic === 'machines//telemetry') count('invalid_empty_machine_key');
+      callback(); return; // poison packets must not replay forever
+    }
     active++;
-    Promise.resolve().then(() => process(parsed.apiKey, parsed.payload, receivedAtMs))
+    // Only the broker's RETAIN bit is evidence of a retained delivery. Keep
+    // transport metadata outside the payload and its duplicate fingerprint.
+    Promise.resolve().then(() => process(parsed.apiKey, parsed.payload, receivedAtMs, packet.retain === true))
       .then(() => { active--; callback(); })
       .catch(error => {
         active--;

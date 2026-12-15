@@ -2,7 +2,7 @@ import path from 'path';
 import { startMQTT, stopMQTT, initIngest, ingressLag } from './mqtt.js';
 import { startHealthServer, setSources } from './health.js';
 import { pool } from './db.js';
-import { redis } from './redis.js';
+import { quitRedis } from './redis.js';
 import { TELEMETRY_COLUMNS, telemetryInsert } from './buffer.js';
 import { missingTelemetryColumns, missingAlarmColumns, missingTables, missingMeterSchema, canRecordMachineComponents } from './src/lib/schema-check.js';
 import { createJournal } from './src/lib/journal.js';
@@ -110,7 +110,7 @@ async function shutdown(signal) {
     log('info', empty ? 'all readings written' : 'readings left in the journal for the next start', journal.stats());
     shifts.stop();
     journal.close();
-    await Promise.allSettled([pool.end(), redis.quit()]);
+    await Promise.allSettled([pool.end(), quitRedis()]);
   } catch (err) {
     log('error', 'shutdown error', { error: err.message });
     journal.sync();

@@ -154,6 +154,30 @@ test('a steady lag is logged when it starts and every 15 minutes, not every minu
   expect(lines.every(l => l.level === 'warn' && Object.keys(l.machines).length === 10)).toBe(true);
 });
 
+test('one retained stale packet does not make the other 104 late readings stale', () => {
+  const { lag, lines, advance } = setup();
+  for (let i = 0; i < 103; i++) lag.observe(83, 48_500);
+  lag.observe(15, 300_000);
+  lag.observe(22, 5_266_474, 'cnc', true);
+  advance(60_000);
+  lag.observe(16, 1_000);
+  expect(lines).toMatchObject([{ level: 'error', late_readings: 105, stale_readings: 1,
+    stale_by_machine: { 22: { readings: 1, retained: 1 } }, worst_ms: 5_266_474 }]);
+  expect(Object.keys(lines[0].stale_by_machine)).toEqual(['22']);
+});
+
+test('a new crossing above five minutes is visible even with a worse machine in both windows', () => {
+  const { lag, lines, advance } = setup();
+  for (const ms of [290_000, 300_001, 300_002]) {
+    lag.observe(22, 5_266_474);
+    lag.observe(83, ms);
+    advance(60_000);
+    lag.observe(16, 1_000);
+  }
+  expect(lines.map(line => line.stale_readings)).toEqual([1, 2]);
+  expect(lines[1].stale_by_machine[83]).toEqual({ readings: 1, retained: 0 });
+});
+
 test('another machine falling behind, or the lag getting worse, is logged at once; from 2 minutes it is an error', () => {
   const { lag, lines, advance } = setup();
   // two minutes per phase, one reading every 3 s from each machine named

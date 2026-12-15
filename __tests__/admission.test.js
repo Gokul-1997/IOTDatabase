@@ -38,6 +38,16 @@ test('fingerprint keeps all signals and ignores object key order', () => {
   expect(fingerprint({ a: 1, b: { c: 2 } })).toBe(fingerprint({ b: { c: 2 }, a: 1 }));
   expect(fingerprint({ time, parts_count: 2, alarm: true })).not.toBe(fingerprint({ time, parts_count: 2, alarm: false }));
 });
+test('a keyless publisher is counted without trusting the machine IP or logging the topic', () => {
+  const process = jest.fn(), count = jest.fn(), log = jest.fn(), ack = jest.fn();
+  const client = {};
+  installAdmission(client, { process, count, log });
+  client.handleMessage(packet({ machine_ip: '192.0.2.1' }, 'machines//telemetry'), ack);
+  expect(count.mock.calls).toEqual([['invalid'], ['invalid_empty_machine_key']]);
+  expect(ack).toHaveBeenCalledTimes(1);
+  expect(process).not.toHaveBeenCalled();
+  expect(log).not.toHaveBeenCalled();
+});
 test('MQTT callback waits for durable admission; failure destroys transport without ACK', async () => {
   let accept;
   const client = { stream: { destroy: jest.fn() } };

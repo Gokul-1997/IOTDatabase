@@ -20,16 +20,18 @@
  */
 
 const FORGET_MS = 10 * 60_000;   // a machine not heard from for 10 min drops off /metrics
+export const MAX_STALE_MS = 5 * 60_000;
 // steps towards the 5-minute limit; a lag that crosses one is logged at once
 const STEPS_MS = [60_000, 120_000, 240_000];
 
-function createSourceLagTracker({ warnMs = 10_000, everyMs = 60_000, remindMs = 15 * 60_000, limitMs = 5 * 60_000, log, now = Date.now } = {}, windowStart = now()) {
+function createSourceLagTracker({ warnMs = 10_000, everyMs = 60_000, remindMs = 15 * 60_000, limitMs = MAX_STALE_MS, log, now = Date.now } = {}, windowStart = now()) {
   const latest = new Map();   // machine id → { ms, at }
-  let late = new Map();       // machine id → { readings, worstMs } since the last summary
+  let late = new Map();       // machine id → counts and worst lag since the last summary
   const shown = new Map();    // unresolved reported machines → last reported severity step
   const recovered = new Set(); // reported machines with a subsequent on-time reading
   let lastShownAt = -Infinity;
-  const stepOf = ms => STEPS_MS.filter(s => ms > s).length;
+  const staleStep = STEPS_MS.length + 1;
+  const stepOf = ms => ms > limitMs ? staleStep : STEPS_MS.filter(s => ms > s).length;
 
   function forget(t) {
     for (const [id, v] of latest) {
@@ -44,24 +46,32 @@ function createSourceLagTracker({ warnMs = 10_000, everyMs = 60_000, remindMs = 
     forget(t);
     if (late.size) {
       const machines = {};
+      const staleByMachine = {};
+      let stale = 0;
       let readings = 0;
       let worst = 0;
+      let previousStep = 0;
+      let newlyLate = false;
       for (const [id, m] of late) {
         machines[id] = m.worstMs;
+        if (m.stale) {
+          staleByMachine[id] = { readings: m.stale, retained: m.retainedStale };
+          stale += m.stale;
+        }
         readings += m.readings;
         worst = Math.max(worst, m.worstMs);
+        const previous = shown.get(id);
+        // Only crossings into the stale bucket need a per-machine alert.
+        // Keep lesser severity steps grouped so adjacent arrivals across a
+        // window boundary don't produce two identical warnings.
+        if (previous == null || (m.stale && previous < staleStep)) newlyLate = true;
+        previousStep = Math.max(previousStep, previous ?? 0);
       }
       const step = stepOf(worst);
-      const newlyLate = [...late.keys()].some(id => !shown.has(id));
-      // Compare the group's severity with machines actually seen late in this
-      // window. A silent severe machine must not mask an active group's rise,
-      // and sequential arrivals at a window boundary must not repeat it.
-      let previousStep = 0;
-      for (const id of late.keys()) previousStep = Math.max(previousStep, shown.get(id) ?? 0);
-      const escalated = step > previousStep;
-      if (newlyLate || escalated || t - lastShownAt >= remindMs) {
+      if (newlyLate || step > previousStep || t - lastShownAt >= remindMs) {
         log(step >= 2 ? 'error' : 'warn', 'readings arriving late', {
           machines, late_readings: readings, worst_ms: worst,
+          stale_readings: stale, stale_by_machine: staleByMachine,
           threshold_ms: warnMs, limit_ms: limitMs, window_s: Math.round((t - windowStart) / 1000)
         });
         for (const [id, m] of late) {
@@ -81,7 +91,7 @@ function createSourceLagTracker({ warnMs = 10_000, everyMs = 60_000, remindMs = 
   }
 
   return {
-    observe(machineId, lagMs) {
+    observe(machineId, lagMs, retained) {
       const t = now();
       latest.set(machineId, { ms: lagMs, at: t });
       if (shown.has(machineId)) {
@@ -89,8 +99,12 @@ function createSourceLagTracker({ warnMs = 10_000, everyMs = 60_000, remindMs = 
         else recovered.add(machineId);
       }
       if (lagMs > warnMs) {
-        const m = late.get(machineId) || { readings: 0, worstMs: 0 };
+        const m = late.get(machineId) || { readings: 0, worstMs: 0, stale: 0, retainedStale: 0 };
         m.readings++;
+        if (lagMs > limitMs) {
+          m.stale++;
+          if (retained) m.retainedStale++;
+        }
         m.worstMs = Math.max(m.worstMs, Math.round(lagMs));
         late.set(machineId, m);
       }
@@ -122,14 +136,14 @@ export function createLagTracker(options = {}) {
   const sources = new Map();
   const startedAt = (options.now ?? Date.now)();
   return {
-    observe(machineId, lagMs, source = 'cnc') {
+    observe(machineId, lagMs, source = 'cnc', retained = false) {
       if (source !== 'cnc' && source !== 'energy') throw new RangeError('Unknown telemetry source');
       if (!sources.has(source)) {
         sources.set(source, createSourceLagTracker({ ...options,
           log: (level, msg, meta) => options.log?.(level, msg, { ...meta, source })
         }, startedAt));
       }
-      sources.get(source).observe(machineId, lagMs);
+      sources.get(source).observe(machineId, lagMs, retained);
       // A silent publisher can still have an unsummarized late observation.
       // Other traffic closes its window without establishing its recovery.
       for (const tracker of sources.values()) tracker.summarizeDue();
